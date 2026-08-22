@@ -64,6 +64,39 @@ def import_spike():
     _echo(pipeline.import_spike_data(cfg, con))
 
 
+@app.command("import-career-source")
+def import_career_source(
+    json_path: str = typer.Option(..., "--json", help="Path to career-source export-profile --schabasch JSON"),
+):
+    """Import a career-source export-profile as the candidate profile (KG-first, no LLM).
+
+    Bypasses the LLM intake: career-source already has structured canonical data,
+    so we import it directly. aspect_texts are computed by the same code path
+    used for LLM-extracted profiles, so downstream embedding/matching is identical.
+    """
+    import json as _json
+    from pathlib import Path as _Path
+    p = _Path(json_path)
+    if not p.exists():
+        typer.echo(f"File not found: {json_path}", err=True)
+        raise typer.Exit(1)
+    profile = _json.loads(p.read_text(encoding="utf-8"))
+    cfg, con = _ctx()
+    result = candidate.import_profile(con, profile, source=str(p))
+    _echo({
+        "imported": True,
+        "seniority": result.get("seniority"),
+        "years_experience": result.get("years_experience"),
+        "skills_count": len(result.get("skills") or []),
+        "skills_preview": (result.get("skills") or [])[:8],
+        "target_roles": result.get("target_roles"),
+        "domains": result.get("domains"),
+        "languages": result.get("languages"),
+        "doc_hash": result.get("doc_hash"),
+        "full_doc_chars": len((result.get("aspect_texts") or {}).get("full_doc", "")),
+    })
+
+
 @app.command()
 def tick(german: bool = typer.Option(False, "--german"),
          budget: int = typer.Option(None, "--budget"),
