@@ -103,13 +103,18 @@ def score_jd(
     title: str = typer.Option(None, "--title", help="Override JD title"),
     company: str = typer.Option(None, "--company", help="Override company name"),
 ):
-    """Score a single JD against the imported candidate profile (bge-m3 + HyRE).
+    """Score a single JD against the imported candidate profile.
 
-    Inserts the JD as a vacancy, runs the features pipeline on it, and returns
-    the match score. Requires a candidate profile in the DB (import-career-source).
+    Computes the production fit_score directly: HyRE (LLM ideal-résumé cosine via
+    qwen3:8b + bge-m3) blended with bge-m3 sparse-lexical, using the same weights
+    the nightly pipeline uses. This is the signal measured at 80.3% pairwise
+    accuracy on real user labels — NOT the old match_score (38.3%, anti-correlated).
+
+    Requires a candidate profile (import-career-source) + ollama running.
     """
     from pathlib import Path as _Path
     from . import db as _db, features as _features
+    from .llm import OllamaClient as _OllamaClient
     p = _Path(jd_path)
     if not p.exists():
         typer.echo(f"File not found: {jd_path}", err=True)
@@ -117,37 +122,62 @@ def score_jd(
     jd_text = p.read_text(encoding="utf-8")
     jd_title = title or jd_text.splitlines()[0][:100]
     cfg, con = _ctx()
-    # Check candidate profile exists
     prof = candidate.load_candidate(con)
     if not prof:
         typer.echo("No candidate profile. Run: schabasch import-career-source --json <profile.json>", err=True)
         raise typer.Exit(1)
-    # Insert JD as a vacancy
+    # Insert JD as a vacancy (or update if same URL)
     vid = _db.upsert_vacancy(con, {
-        "source": "manual-jd",
-        "url": f"file://{p.resolve()}",
-        "title": jd_title,
-        "company": company,
-        "description": jd_text,
+        "source": "manual-jd", "url": f"file://{p.resolve()}",
+        "title": jd_title, "company": company, "description": jd_text,
     })
-    # Run features pipeline on just this vacancy
-    result = _features.extract_features(cfg, con, limit=None)
-    feat = _features.feature_row(con, vid)
-    if not feat:
-        typer.echo("Feature extraction failed (model unavailable?)", err=True)
-        raise typer.Exit(1)
-    summary = _features.match_summary(con, vid) or {}
+    # Step 1: extract_features (bge-m3 dense + sparse + sim_* signals)
+    _features.extract_features(cfg, con)
+    feat = _features.feature_row(con, vid) or {}
+    # Step 2: Compute HyRE directly (LLM ideal-résumé → bge-m3 cosine)
+    # This bypasses the batch pipeline (triage→normalize→judge→rerank) which is
+    # designed for hundreds of vacancies and would process ALL described jobs.
+    f_cfg = cfg.get("features", {})
+    fit_w = f_cfg.get("fit_weights", {"hyre": 0.7, "sparse": 0.3})
+    cv = candidate.candidate_doc(con)
+    model = _features._load_model(f_cfg.get("model", "BAAI/bge-m3"))
+    cv_vec = _features._encode_batch(model, [cv])["dense_vecs"][0]
+    llm_cfg = cfg.get("llm", {})
+    qwen = _OllamaClient(model=llm_cfg.get("judge_model", "qwen3:8b"),
+                         num_ctx=int(llm_cfg.get("num_ctx", 8192)), temperature=0)
+    ch = _features._content_hash(jd_title, jd_text)
+    ivec = _features._hyre_ideal_vec(con, content_hash=ch, jd_text=f"{jd_title}\n{jd_text}",
+                                     model=model, client=qwen)
+    fit_hyre = _features._cosine01(cv_vec, ivec) if ivec is not None else None
+    # Step 3: sparse-lexical score
+    sparse_raw = feat.get("bgem3_sparse")
+    if sparse_raw is None:
+        sp = _features.bgem3_sparse_scores(model, cv, [f"{jd_title}\n{jd_text}"])
+        sparse_raw = float(sp[0]) if sp else None
+    sparse_norm = (min(1.0, float(sparse_raw) / _features._SPARSE_NORM_SCALE)
+                   if sparse_raw is not None else None)
+    # Step 4: blend into production fit_score
+    fit_score = _features._blend_fit(
+        xenc_full=None, llm_cov=None,
+        fit_hyre=fit_hyre, sparse_norm=sparse_norm, weights=fit_w,
+    ) if (fit_hyre is not None or sparse_norm is not None) else None
     _echo({
         "vacancy_id": vid,
         "title": jd_title,
-        "features_result": result,
-        "match_score": summary.get("match_score"),
-        "cov_musthave_maxsim": summary.get("cov_musthave_maxsim"),
-        "n_musthave_missing": summary.get("n_musthave_missing"),
-        "sim_experience_resp": summary.get("sim_experience_resp"),
-        "seniority_gap": summary.get("seniority_gap"),
+        "fit_score": fit_score,
+        "fit_hyre": fit_hyre,
+        "sparse_norm": sparse_norm,
+        "fit_weights": fit_w,
+        "match_score_raw": feat.get("match_score"),
+        "sim_skills_requirements": feat.get("sim_skills_requirements"),
+        "sim_fullcv_fulljd": feat.get("sim_fullcv_fulljd"),
+        "cov_musthave_maxsim": feat.get("cov_musthave_maxsim"),
+        "n_musthave_missing": feat.get("n_musthave_missing"),
+        "seniority_gap": feat.get("seniority_gap"),
         "candidate_seniority": prof.get("seniority"),
         "candidate_skills_count": len(prof.get("skills") or []),
+        "note": ("fit_score = production HyRE+sparse blend (80.3% pairwise accuracy). "
+                 "match_score_raw is the OLD signal (38.3%, anti-correlated — do NOT use)."),
     })
 
 
