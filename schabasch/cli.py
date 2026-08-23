@@ -97,6 +97,60 @@ def import_career_source(
     })
 
 
+@app.command("score-jd")
+def score_jd(
+    jd_path: str = typer.Argument(..., help="JD text file path"),
+    title: str = typer.Option(None, "--title", help="Override JD title"),
+    company: str = typer.Option(None, "--company", help="Override company name"),
+):
+    """Score a single JD against the imported candidate profile (bge-m3 + HyRE).
+
+    Inserts the JD as a vacancy, runs the features pipeline on it, and returns
+    the match score. Requires a candidate profile in the DB (import-career-source).
+    """
+    from pathlib import Path as _Path
+    from . import db as _db, features as _features
+    p = _Path(jd_path)
+    if not p.exists():
+        typer.echo(f"File not found: {jd_path}", err=True)
+        raise typer.Exit(1)
+    jd_text = p.read_text(encoding="utf-8")
+    jd_title = title or jd_text.splitlines()[0][:100]
+    cfg, con = _ctx()
+    # Check candidate profile exists
+    prof = candidate.load_candidate(con)
+    if not prof:
+        typer.echo("No candidate profile. Run: schabasch import-career-source --json <profile.json>", err=True)
+        raise typer.Exit(1)
+    # Insert JD as a vacancy
+    vid = _db.upsert_vacancy(con, {
+        "source": "manual-jd",
+        "url": f"file://{p.resolve()}",
+        "title": jd_title,
+        "company": company,
+        "description": jd_text,
+    })
+    # Run features pipeline on just this vacancy
+    result = _features.extract_features(cfg, con, limit=None)
+    feat = _features.feature_row(con, vid)
+    if not feat:
+        typer.echo("Feature extraction failed (model unavailable?)", err=True)
+        raise typer.Exit(1)
+    summary = _features.match_summary(con, vid) or {}
+    _echo({
+        "vacancy_id": vid,
+        "title": jd_title,
+        "features_result": result,
+        "match_score": summary.get("match_score"),
+        "cov_musthave_maxsim": summary.get("cov_musthave_maxsim"),
+        "n_musthave_missing": summary.get("n_musthave_missing"),
+        "sim_experience_resp": summary.get("sim_experience_resp"),
+        "seniority_gap": summary.get("seniority_gap"),
+        "candidate_seniority": prof.get("seniority"),
+        "candidate_skills_count": len(prof.get("skills") or []),
+    })
+
+
 @app.command()
 def tick(german: bool = typer.Option(False, "--german"),
          budget: int = typer.Option(None, "--budget"),
