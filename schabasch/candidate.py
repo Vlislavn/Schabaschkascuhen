@@ -243,3 +243,34 @@ def candidate_doc(con) -> str | None:
     """Return the full-doc embed string for the latest profile."""
     texts = aspect_texts(con)
     return texts.get("full_doc") if texts else None
+
+
+def import_profile(con, profile: dict[str, Any], *, source: str = "career-source") -> dict:
+    """Import a pre-structured candidate profile (KG-first, no LLM).
+
+    This is the deterministic counterpart to extract_candidate(): instead of
+    calling an LLM to parse CV text, it takes a ready-made profile dict (e.g.
+    from career-source's `export-profile --schabasch`) and stores it directly.
+
+    The profile must contain the _REQUIRED keys (skills, experience). Optional
+    keys are default-filled by _validate(). aspect_texts are computed by the
+    same _build_aspect_texts() used for LLM-extracted profiles, so downstream
+    embedding/matching is identical regardless of intake path.
+    """
+    _ensure_schema(con)
+    profile = _validate(profile)
+    aspect_texts = _build_aspect_texts(profile)
+    doc_hash = hashlib.sha256(
+        json.dumps(aspect_texts, sort_keys=True).encode()
+    ).hexdigest()[:16]
+
+    now = datetime.now(timezone.utc).isoformat()
+    con.execute(
+        """INSERT INTO candidate_profile
+           (created_at, raw_input, profile_json, aspect_texts, doc_hash)
+           VALUES (?, ?, ?, ?, ?)""",
+        (now, f"import:{source}", json.dumps(profile, ensure_ascii=False),
+         json.dumps(aspect_texts, ensure_ascii=False), doc_hash),
+    )
+    con.commit()
+    return {**profile, "aspect_texts": aspect_texts, "doc_hash": doc_hash}
